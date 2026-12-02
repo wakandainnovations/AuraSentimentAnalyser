@@ -38,9 +38,9 @@ public class SentimentAnalysis {
             .setSocketTimeout(120000)
             .build();
 
-    private static final String DB_URL;
-    private static final String USER;
-    private static final String PASS;
+    static final String DB_URL;
+    static final String USER;
+    static final String PASS;
     private static final String LLM_URL;
     private static final String PROMPT_MEDIA_MOVIE_TEMPLATE;
     private static final String PROMPT_MEDIA_MOVIE_INVALID_TEMPLATE;
@@ -56,6 +56,7 @@ public class SentimentAnalysis {
     private static final String PROMPT_POLITICS_CAMPAIGN_TEMPLATE;
     private static final String PROMPT_POLITICS_PARTY_TEMPLATE;
     private static final String PROMPT_CLASSIFICATION_MOVIE_TEMPLATE;
+    private static final String PROMPT_PROMOTIONAL_MOVIE_TEMPLATE;
 
     // How many LLM calls the scoring loop keeps in flight at once (llm.parallelism, default 8).
     // The cloud model answers ~1s per call and handled 16 concurrent calls without a 429 in
@@ -89,7 +90,8 @@ public class SentimentAnalysis {
             PROMPT_POLITICS_CAMPAIGN_TEMPLATE = props.getProperty("prompt.politics.campaign");
             PROMPT_POLITICS_PARTY_TEMPLATE = props.getProperty("prompt.politics.party");
             PROMPT_CLASSIFICATION_MOVIE_TEMPLATE = props.getProperty("prompt.classification.movie");
-            LLM_PARALLELISM = Math.max(1, Integer.parseInt(props.getProperty("llm.parallelism", "8").trim()));
+            PROMPT_PROMOTIONAL_MOVIE_TEMPLATE = props.getProperty("prompt.promotional.movie");
+            LLM_PARALLELISM = Math.max(1, Integer.parseInt(System.getProperty("llm.parallelism", props.getProperty("llm.parallelism", "8")).trim()));
             LLM_POOL = Executors.newFixedThreadPool(LLM_PARALLELISM, r -> {
                 Thread t = new Thread(r, "llm-call");
                 t.setDaemon(true);
@@ -114,7 +116,16 @@ public class SentimentAnalysis {
     private static final String PASS_POSITIVE = "positive";
     private static final String PASS_NEGATIVE = "negative";
     private static final String PASS_NEUTRAL = "neutral";
+    // The promotional check (prompt.promotional.movie). Versioned so a stricter definition can re-run
+    // over every post: bump the name and each relevant post is checked once more.
+    private static final String PASS_PROMO = "promo_v2";
     private static final String[] SENTIMENT_TABLES = {"x_posts", "instagram_posts", "youtube_comments", "reddit_posts"};
+    // mentions.platform for each source table (the copier's names).
+    private static final Map<String, String> MENTION_PLATFORM = Map.of(
+            "x_posts", "X", "instagram_posts", "INSTAGRAM", "youtube_comments", "YOUTUBE", "reddit_posts", "REDDIT");
+    // The classification prompt's content_intent for a post that isn't about the film at all (a generic
+    // title such as "Train" or "Father" matching everyday posts). Such a post is invalid: see invalidateIrrelevant.
+    private static final String INTENT_IRRELEVANT = "irrelevant";
 
     public static void main(String[] args) {
         // Must finish before any pass starts, since every pass query filters on sentiment_passes.
@@ -139,6 +150,11 @@ public class SentimentAnalysis {
                     try (Connection conn = DriverManager.getConnection(DB_URL, USER, PASS)) {
                         while (!Thread.currentThread().isInterrupted()) {
                             markRetweets(conn);
+                            // Catches the backlog on the first pass, and any post the copier re-copied
+                            // into mentions while it was being invalidated.
+                            for (String table : SENTIMENT_TABLES) {
+                                invalidateIrrelevant(conn, table, null);
+                            }
                             // Rows sent for initial scoring this pass. Classification isn't counted:
                             // a row it can't classify stays eligible and would keep the loop spinning.
                             int scored = 0;
@@ -150,6 +166,14 @@ public class SentimentAnalysis {
                             processClassificationYoutube(conn, "published_at");
                             scored += processRedditPosts(conn);
                             processClassificationReddit(conn, "created_at");
+                            // Counted like scoring, so the loop keeps going until the backlog of
+                            // posts without the promotional check is cleared.
+                            scored += processPromotional(conn, "x_posts", "created_at", "text");
+                            scored += processPromotional(conn, "instagram_posts", "timestamp", "text");
+                            scored += processPromotional(conn, "youtube_comments", "published_at",
+                                    "CASE WHEN video_title IS NULL OR TRIM(video_title) = '' THEN text ELSE video_title || E'\\n' || text END");
+                            scored += processPromotional(conn, "reddit_posts", "created_at",
+                                    "CASE WHEN text IS NULL OR TRIM(text) = '' THEN title ELSE title || E'\\n' || text END");
                             // Go straight into the next pass while there is a backlog; only wait
                             // for new posts once a pass found nothing left to score.
                             if (scored == 0) {
@@ -589,6 +613,62 @@ public class SentimentAnalysis {
         return batch.size();
     }
 
+    // Asks prompt.promotional.movie, on its own, whether each relevant movie post (scored above 0) is
+    // promotion rather than a viewer's own opinion, and stores the answer in is_promotional, replacing
+    // what the sentiment prompt guessed. The Whistle Score leaves promotional posts out. Runs once per
+    // post (PASS_PROMO), newest first and capped per pass; older posts are backfilled the same way.
+    static int processPromotional(Connection conn, String tableName, String timestampColumn, String textExpr)
+            throws SQLException {
+        return processPromotional(conn, tableName, timestampColumn, textExpr, null);
+    }
+
+    // entityId: only posts linked to that film in mentions (PromoBackfillBatch checks small films first).
+    static int processPromotional(Connection conn, String tableName, String timestampColumn, String textExpr, Long entityId)
+            throws SQLException {
+        if (PROMPT_PROMOTIONAL_MOVIE_TEMPLATE == null) {
+            return 0;
+        }
+        String sql = "SELECT id, " + textExpr + " AS body, keyword, author FROM " + tableName +
+                " WHERE sentiment_score > 0 AND sentiment_category = 'media.movie'" +
+                " AND keyword IS NOT NULL AND TRIM(keyword) <> ''" +
+                " AND '" + PASS_INITIAL + "' = ANY(sentiment_passes)" +
+                " AND NOT ('" + PASS_PROMO + "' = ANY(sentiment_passes))" +
+                (entityId == null ? "" : " AND id IN (SELECT m.post_id FROM mentions m JOIN mention_entities me" +
+                        " ON me.mention_id = m.id WHERE me.managed_entity_id = " + entityId.longValue() + ")") +
+                " ORDER BY " + timestampColumn + " DESC NULLS LAST LIMIT " + PASS_LIMIT;
+        List<String[]> batch = new ArrayList<>();
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(sql)) {
+            while (rs.next()) {
+                batch.add(new String[]{rs.getString("id"), rs.getString("body"), rs.getString("keyword"), rs.getString("author")});
+            }
+        }
+        String update = "UPDATE " + tableName + " SET is_promotional = ? WHERE id = ?";
+        runLlmBatch(tableName + " promotional", batch,
+                row -> {
+                    String body = row[1] == null ? "" : row[1];
+                    String author = row[3] == null ? "unknown" : row[3].replace("{", "(").replace("}", ")");
+                    return callSentimentApi(PROMPT_PROMOTIONAL_MOVIE_TEMPLATE.replace("{author}", author), body, row[2]);
+                },
+                (row, response) -> {
+                    Boolean promo = response.getIsPromotional();
+                    if (promo != null) {
+                        try (PreparedStatement pstmt = conn.prepareStatement(update)) {
+                            pstmt.setBoolean(1, promo);
+                            pstmt.setString(2, row[0]);
+                            pstmt.executeUpdate();
+                        }
+                    }
+                    // A reply without the flag (prose, bad JSON) is not retried forever: the sentiment
+                    // prompt's own guess stays.
+                    markPassDone(conn, tableName, row[0], PASS_PROMO);
+                });
+        if (!batch.isEmpty()) {
+            System.out.println("Promotional check: " + batch.size() + " " + tableName + " row(s)");
+        }
+        return batch.size();
+    }
+
     // YouTube comments are replies to a video, not self-contained posts - a short reaction like
     // "Super" or "can't wait!" has no keyword or cinematic anchor of its own, so scoring/classifying
     // the comment text alone starves the LLM of the context it needs to tell a genuine fan reaction
@@ -810,6 +890,52 @@ public class SentimentAnalysis {
             pstmt.setString(4, response.getTopicCategory());
             pstmt.setString(5, id);
             pstmt.executeUpdate();
+        }
+        if (INTENT_IRRELEVANT.equalsIgnoreCase(response.getContentIntent())) {
+            invalidateIrrelevant(conn, tableName, id);
+        }
+    }
+
+    /**
+     * Marks posts the classifier says are not about the film (content_intent 'irrelevant') invalid, the way a
+     * post the sentiment prompt rejects is: sentiment_score 0. Classification runs after scoring, so these
+     * posts had a 1-50 score that the copier files as NEGATIVE, which sank generic-titled films' Whistles.
+     * The copier copies any score > 0 into mentions every hour, so the post may already be there: its
+     * mention and entity links are deleted here too, in the same transaction, rather than waiting for the
+     * copier's next run (which also drops score-0 posts). With score 0 no later pass picks the post up again.
+     * id null = every such post in the table; otherwise just that one. Returns the posts newly invalidated.
+     */
+    static int invalidateIrrelevant(Connection conn, String tableName, String id) throws SQLException {
+        String only = id == null ? "" : " AND id = ?";
+        String irrelevantIds = "SELECT id FROM " + tableName + " WHERE content_intent = '" + INTENT_IRRELEVANT + "'" + only;
+        String[] sqls = {
+                "DELETE FROM mention_entities WHERE mention_id IN (SELECT id FROM mentions WHERE platform = ? AND post_id IN (" + irrelevantIds + "))",
+                "DELETE FROM mentions WHERE platform = ? AND post_id IN (" + irrelevantIds + ")",
+                "UPDATE " + tableName + " SET sentiment_score = 0 WHERE content_intent = '" + INTENT_IRRELEVANT + "' AND sentiment_score > 0" + only,
+        };
+        boolean autoCommit = conn.getAutoCommit();
+        conn.setAutoCommit(false);
+        try {
+            int[] counts = new int[sqls.length];
+            for (int i = 0; i < sqls.length; i++) {
+                try (PreparedStatement pstmt = conn.prepareStatement(sqls[i])) {
+                    int idx = 1;
+                    if (i < 2) pstmt.setString(idx++, MENTION_PLATFORM.get(tableName));
+                    if (id != null) pstmt.setString(idx, id);
+                    counts[i] = pstmt.executeUpdate();
+                }
+            }
+            conn.commit();
+            if (counts[1] > 0 || counts[2] > 0) {
+                System.out.println("Invalidated " + counts[2] + " irrelevant " + tableName + " post(s)"
+                        + (id != null ? " (id " + id + ")" : "") + "; removed " + counts[1] + " from mentions.");
+            }
+            return counts[2];
+        } catch (SQLException e) {
+            conn.rollback();
+            throw e;
+        } finally {
+            conn.setAutoCommit(autoCommit);
         }
     }
 
