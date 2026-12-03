@@ -710,7 +710,7 @@ public class SentimentAnalysis {
     }
 
     private static void processClassificationYoutube(Connection conn, String timestampColumn) throws SQLException {
-        String sql = "SELECT id, text, video_title, keyword, author FROM youtube_comments" +
+        String sql = "SELECT id, text, video_title, keyword, author, entity, " + timestampColumn + " AS posted FROM youtube_comments" +
                 " WHERE text IS NOT NULL AND TRIM(text) <> ''" +
                 " AND keyword IS NOT NULL AND TRIM(keyword) <> ''" +
                 " AND sentiment_category = 'media.movie'" +
@@ -728,13 +728,18 @@ public class SentimentAnalysis {
                         rs.getString("id"),
                         (videoTitle != null && !videoTitle.trim().isEmpty()) ? videoTitle + "\n" + text : text,
                         rs.getString("keyword"),
-                        rs.getString("author")
+                        rs.getString("author"),
+                        rs.getString("entity"),
+                        postDay(rs.getTimestamp("posted"))
                 });
             }
         }
+        if (batch.isEmpty()) return;
+        Map<String, String> films = loadFilmContexts(conn);
 
         runLlmBatch("youtube_comments classification", batch,
-                row -> getContentClassification(row[1], row[2], row[3]),
+                // youtube_comments.keyword holds the entity name, so it is the fallback lookup key
+                row -> getContentClassification(row[1], row[2], row[3], filmContext(films, row[4], row[2], row[5])),
                 (row, classificationResponse) -> {
                     System.out.println("Updating classification for youtube_comments id: " + row[0] + ", author_type: " + classificationResponse.getAuthorType());
                     updateClassification(conn, "youtube_comments", row[0], classificationResponse);
@@ -745,7 +750,7 @@ public class SentimentAnalysis {
     // for media.movie today, and unlike sentiment it doesn't need periodic recomputation, so this
     // only processes rows that haven't been classified yet.
     private static void processClassification(Connection conn, String tableName, String timestampColumn) throws SQLException {
-        String sql = "SELECT id, text, keyword, author FROM " + tableName +
+        String sql = "SELECT id, text, keyword, author, entity, " + timestampColumn + " AS posted FROM " + tableName +
                 " WHERE text IS NOT NULL AND TRIM(text) <> ''" +
                 " AND keyword IS NOT NULL AND TRIM(keyword) <> ''" +
                 " AND sentiment_category = 'media.movie'" +
@@ -761,13 +766,17 @@ public class SentimentAnalysis {
                         rs.getString("id"),
                         rs.getString("text"),
                         rs.getString("keyword"),
-                        rs.getString("author")
+                        rs.getString("author"),
+                        rs.getString("entity"),
+                        postDay(rs.getTimestamp("posted"))
                 });
             }
         }
+        if (batch.isEmpty()) return;
+        Map<String, String> films = loadFilmContexts(conn);
 
         runLlmBatch(tableName + " classification", batch,
-                row -> getContentClassification(row[1], row[2], row[3]),
+                row -> getContentClassification(row[1], row[2], row[3], filmContext(films, row[4], row[2], row[5])),
                 (row, classificationResponse) -> {
                     System.out.println("Updating classification for id: " + row[0] + ", author_type: " + classificationResponse.getAuthorType());
                     updateClassification(conn, tableName, row[0], classificationResponse);
@@ -775,7 +784,7 @@ public class SentimentAnalysis {
     }
 
     private static void processClassificationReddit(Connection conn, String timestampColumn) throws SQLException {
-        String sql = "SELECT id, title, text, keyword, author FROM reddit_posts" +
+        String sql = "SELECT id, title, text, keyword, author, entity, " + timestampColumn + " AS posted FROM reddit_posts" +
                 " WHERE keyword IS NOT NULL AND TRIM(keyword) <> ''" +
                 " AND sentiment_category = 'media.movie'" +
                 " AND author_type IS NULL" +
@@ -792,24 +801,109 @@ public class SentimentAnalysis {
                         rs.getString("id"),
                         (text != null && !text.trim().isEmpty()) ? title + "\n" + text : title,
                         rs.getString("keyword"),
-                        rs.getString("author")
+                        rs.getString("author"),
+                        rs.getString("entity"),
+                        postDay(rs.getTimestamp("posted"))
                 });
             }
         }
+        if (batch.isEmpty()) return;
+        Map<String, String> films = loadFilmContexts(conn);
 
         runLlmBatch("reddit_posts classification", batch,
-                row -> getContentClassification(row[1], row[2], row[3]),
+                row -> getContentClassification(row[1], row[2], row[3], filmContext(films, row[4], row[2], row[5])),
                 (row, classificationResponse) -> {
                     System.out.println("Updating classification for reddit_posts id: " + row[0] + ", author_type: " + classificationResponse.getAuthorType());
                     updateClassification(conn, "reddit_posts", row[0], classificationResponse);
                 });
     }
 
+    // Kept with this signature for YoutubeBacklogReclassifyBatch (reflection): classifies without film details.
     private static ClassificationResponse getContentClassification(String text, String keyword, String author) throws IOException {
-        return callClassificationApi(PROMPT_CLASSIFICATION_MOVIE_TEMPLATE, text, keyword, author);
+        return getContentClassification(text, keyword, author, null);
     }
 
-    private static ClassificationResponse callClassificationApi(String promptTemplate, String text, String keyword, String author) throws IOException {
+    private static ClassificationResponse getContentClassification(String text, String keyword, String author,
+                                                                   String filmContext) throws IOException {
+        return callClassificationApi(PROMPT_CLASSIFICATION_MOVIE_TEMPLATE, text, keyword, author, filmContext);
+    }
+
+    private static final String NO_FILM_CONTEXT = "Film details: not available - judge from the post alone.";
+
+    /**
+     * The film each tracked entity name stands for, as the {film_context} block of the classification prompt:
+     * title, original title, language, release date, director, cast and genres, from tracked_releases (TMDB),
+     * else managed_entities. The prompt uses it to tell the film apart from another work with the same name
+     * (the Malayalam "Hail Mary" vs Hollywood's "Project Hail Mary" or 2Pac's song). Keyed by lower-cased
+     * entity name. Read once per classification pass; an empty map if the query fails.
+     */
+    static Map<String, String> loadFilmContexts(Connection conn) {
+        Map<String, String> out = new HashMap<>();
+        String sql = "SELECT entity_name AS name, title, original_title, language, release_date, director, " +
+                "context_terms AS cast_names, genres FROM tracked_releases " +
+                "UNION ALL SELECT me.name, me.name, NULL, me.language, me.release_date, me.director, NULL, me.genre " +
+                "FROM managed_entities me WHERE NOT EXISTS (SELECT 1 FROM tracked_releases t WHERE lower(t.entity_name) = lower(me.name))";
+        try (Statement stmt = conn.createStatement(); ResultSet rs = stmt.executeQuery(sql)) {
+            while (rs.next()) {
+                String name = rs.getString("name");
+                if (name == null || name.isBlank()) continue;
+                StringBuilder b = new StringBuilder("Film details (use these to tell this film apart from any other film, ")
+                        .append("series, book, song, game or person with the same name):\n");
+                String title = rs.getString("title");
+                String original = rs.getString("original_title");
+                b.append("  - Title: ").append(title != null ? title : name);
+                if (original != null && !original.isBlank() && !original.equalsIgnoreCase(title)) {
+                    b.append(" (original title: ").append(original).append(")");
+                }
+                b.append("\n");
+                String language = rs.getString("language");
+                if (language != null && !language.isBlank()) {
+                    b.append("  - Language: ").append(Character.toUpperCase(language.charAt(0)))
+                            .append(language.substring(1)).append(" (an Indian film)\n");
+                }
+                appendLine(b, "Release date", rs.getString("release_date"));
+                appendLine(b, "Director", rs.getString("director"));
+                appendLine(b, "Cast", rs.getString("cast_names"));
+                appendLine(b, "Genres", rs.getString("genres"));
+                out.putIfAbsent(name.trim().toLowerCase(), b.toString().stripTrailing());
+            }
+        } catch (SQLException e) {
+            System.err.println("Could not load film details for classification (" + e.getMessage()
+                    + "); classifying without them.");
+        }
+        return out;
+    }
+
+    private static void appendLine(StringBuilder b, String label, String value) {
+        if (value != null && !value.isBlank()) {
+            b.append("  - ").append(label).append(": ").append(value.replace(",", ", ").replaceAll("\\s+", " ").trim()).append("\n");
+        }
+    }
+
+    /**
+     * The {film_context} block for a post: by its entity, else its keyword (YouTube stores the entity name there),
+     * plus the day the post was written. The prompt checks it against the release date: a verdict on the whole
+     * film written well before release is about some other work (Hollywood's "Project Hail Mary" reviews posted a
+     * week before the Malayalam "Hail Mary" came out).
+     */
+    static String filmContext(Map<String, String> films, String entity, String keyword, String postDay) {
+        String film = NO_FILM_CONTEXT;
+        for (String key : new String[]{entity, keyword}) {
+            if (key != null && films.containsKey(key.trim().toLowerCase())) {
+                film = films.get(key.trim().toLowerCase());
+                break;
+            }
+        }
+        return postDay == null ? film : film + "\nThis post was written on: " + postDay;
+    }
+
+    /** yyyy-MM-dd of a post's timestamp, or null. */
+    private static String postDay(Timestamp ts) {
+        return ts == null ? null : ts.toLocalDateTime().toLocalDate().toString();
+    }
+
+    private static ClassificationResponse callClassificationApi(String promptTemplate, String text, String keyword, String author,
+                                                                String filmContext) throws IOException {
         int maxRetries = 20;
         int retryCount = 0;
         int proseReplies = 0;
@@ -823,9 +917,11 @@ public class SentimentAnalysis {
                     return new ClassificationResponse();
                 }
 
+                // {film_context} before {text}, so a post that happens to contain the placeholder is left alone.
                 String promptString = promptTemplate.replace("{keyword}", keyword)
-                        .replace("{text}", text)
-                        .replace("{author}", author != null ? author : "");
+                        .replace("{film_context}", filmContext != null ? filmContext : NO_FILM_CONTEXT)
+                        .replace("{author}", author != null ? author : "")
+                        .replace("{text}", text);
                 PromptRequest payload = new PromptRequest(promptString);
                 String jsonPayload = gson.toJson(payload);
 
