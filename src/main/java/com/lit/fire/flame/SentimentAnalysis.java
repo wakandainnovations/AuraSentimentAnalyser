@@ -451,6 +451,17 @@ public class SentimentAnalysis {
         return Boolean.TRUE.equals(a) || Boolean.TRUE.equals(b);
     }
 
+    // The invalid-post prompts answer with a relevance flag: -1 = not about the entity, 1000 = keep.
+    // Only an exact -1 invalidates. The model sometimes slips into scoring sentiment instead (0, 1, 100
+    // or -1000 for a harsh review), and treating those as "invalid" used to drop genuine negative posts.
+    static boolean isInvalidFlag(SentimentResponse response) {
+        long score = Math.round(response.getPositivityScore());
+        if (score != -1 && score != 1000) {
+            System.out.println("Invalid-post check returned " + score + " (expected -1 or 1000); keeping the post");
+        }
+        return score == -1;
+    }
+
     private static void processRedditPostsFilterInvalidPosts(Connection conn, String timestampColumn) throws SQLException {
         String sql = "SELECT id, title, text, keyword, sentiment_category FROM reddit_posts WHERE sentiment_score IS NOT NULL AND sentiment_score > 0" +
                 " AND NOT ('" + PASS_INVALID + "' = ANY(sentiment_passes))" +
@@ -470,7 +481,7 @@ public class SentimentAnalysis {
                         String tempCategory = category + ".invalid";
                         SentimentResponse sentimentResponse = getRedditSentiment(title, text, keyword, tempCategory);
                         System.out.println("Updating sentiment score for id (invalid posts): " + id + ", keyword: " + keyword + ", score: " + sentimentResponse.getPositivityScore());
-                        if (sentimentResponse.getPositivityScore() <= 0) {
+                        if (isInvalidFlag(sentimentResponse)) {
                             sentimentResponse.setCategory(category);
                             updateSentimentScore(conn, "reddit_posts", id, sentimentResponse);
                         }
@@ -534,7 +545,10 @@ public class SentimentAnalysis {
                         String tempCategory = category + ".negative";
                         SentimentResponse sentimentResponse = getRedditSentiment(title, text, keyword, tempCategory);
                         System.out.println("Updating sentiment score for id (negative posts): " + id + ", keyword: " + keyword + ", score: " + sentimentResponse.getPositivityScore());
-                        if (sentimentResponse.getPositivityScore() <= 50) {
+                        // 1-50 = negative; 51-75 = the prompt found no opinion against the film, so the post
+                        // moves up to neutral (before, a no-opinion post stuck here was saved as 50 = NEGATIVE).
+                        double negScore = sentimentResponse.getPositivityScore();
+                        if (negScore >= 1 && negScore <= 75) {
                             sentimentResponse.setCategory(category);
                             updateSentimentScore(conn, "reddit_posts", id, sentimentResponse);
                         }
@@ -1036,7 +1050,11 @@ public class SentimentAnalysis {
     }
 
     private static void processTableFilterInvalidPosts(Connection conn, String tableName, String timestampColumn) throws SQLException {
-        String sql = "SELECT id, text, keyword, sentiment_category FROM " + tableName + " WHERE sentiment_score IS NOT NULL AND sentiment_score > 0" +
+        // A YouTube comment rarely names the film itself; the video it sits under does, so the prompt
+        // gets the video title first (the prompt's Keyword Absence and game-collision rules rely on it).
+        boolean youtube = "youtube_comments".equals(tableName);
+        String sql = "SELECT id, text, keyword, sentiment_category" + (youtube ? ", video_title" : "") +
+                " FROM " + tableName + " WHERE sentiment_score IS NOT NULL AND sentiment_score > 0" +
                 " AND NOT ('" + PASS_INVALID + "' = ANY(sentiment_passes))" +
                 " ORDER BY " + timestampColumn + " DESC NULLS LAST";//v2
 //        String sql = "SELECT id, text, keyword, sentiment_category FROM " + tableName + " WHERE keyword = 'parasakthi' AND text LIKE '%oast%'";
@@ -1052,9 +1070,12 @@ public class SentimentAnalysis {
                 if (text != null && !text.trim().isEmpty() && keyword != null && !keyword.trim().isEmpty()) {
                     try {
                         String tempCategory = category + ".invalid";
-                        SentimentResponse sentimentResponse = getAverageSentimentScore(text, keyword, tempCategory);
+                        String videoTitle = youtube ? rs.getString("video_title") : null;
+                        String input = (videoTitle == null || videoTitle.isBlank()) ? text
+                                : "Video title: " + videoTitle + "\nComment: " + text;
+                        SentimentResponse sentimentResponse = getAverageSentimentScore(input, keyword, tempCategory);
                         System.out.println("Updating sentiment score for id (invalid posts): " + id + ", keyword: " + keyword + ", score: " + sentimentResponse.getPositivityScore());
-                        if (sentimentResponse.getPositivityScore() <= 0) {
+                        if (isInvalidFlag(sentimentResponse)) {
                             sentimentResponse.setCategory(category);
                             updateSentimentScore(conn, tableName, id, sentimentResponse);
                         }
@@ -1116,7 +1137,10 @@ public class SentimentAnalysis {
                         String tempCategory = category + ".negative";
                         SentimentResponse sentimentResponse = getAverageSentimentScore(text, keyword, tempCategory);
                         System.out.println("Updating sentiment score for id (negative posts): " + id + ", keyword: " + keyword + ", score: " + sentimentResponse.getPositivityScore());
-                        if (sentimentResponse.getPositivityScore() <= 50) {
+                        // 1-50 = negative; 51-75 = the prompt found no opinion against the film, so the post
+                        // moves up to neutral (before, a no-opinion post stuck here was saved as 50 = NEGATIVE).
+                        double negScore = sentimentResponse.getPositivityScore();
+                        if (negScore >= 1 && negScore <= 75) {
                             sentimentResponse.setCategory(category);
                             updateSentimentScore(conn, tableName, id, sentimentResponse);
                         }
