@@ -20,8 +20,8 @@ public class PromoBackfillBatch {
     private static final String[][] TABLES = {
             {"x_posts", "created_at", "text"},
             {"instagram_posts", "timestamp", "text"},
-            {"youtube_comments", "published_at",
-                    "CASE WHEN video_title IS NULL OR TRIM(video_title) = '' THEN text ELSE video_title || E'\\n' || text END"},
+            // youtube_comments: its own check now (YoutubePromoBackfill, pass promo_yt_v3); promo_v2 here
+            // would overwrite it with a verdict on the video title.
             {"reddit_posts", "created_at",
                     "CASE WHEN text IS NULL OR TRIM(text) = '' THEN title ELSE title || E'\\n' || text END"},
     };

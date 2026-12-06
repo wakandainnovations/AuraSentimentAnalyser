@@ -61,6 +61,7 @@ public class SentimentAnalysis {
     private static final String PROMPT_POLITICS_PARTY_TEMPLATE;
     private static final String PROMPT_CLASSIFICATION_MOVIE_TEMPLATE;
     private static final String PROMPT_PROMOTIONAL_MOVIE_TEMPLATE;
+    private static final String PROMPT_PROMOTIONAL_YOUTUBE_TEMPLATE;
 
     // How many LLM calls the scoring loop keeps in flight at once (llm.parallelism, default 8).
     // The cloud model answers ~1s per call and handled 16 concurrent calls without a 429 in
@@ -95,6 +96,7 @@ public class SentimentAnalysis {
             PROMPT_POLITICS_PARTY_TEMPLATE = props.getProperty("prompt.politics.party");
             PROMPT_CLASSIFICATION_MOVIE_TEMPLATE = props.getProperty("prompt.classification.movie");
             PROMPT_PROMOTIONAL_MOVIE_TEMPLATE = props.getProperty("prompt.promotional.movie");
+            PROMPT_PROMOTIONAL_YOUTUBE_TEMPLATE = props.getProperty("prompt.promotional.youtube.movie");
             LLM_PARALLELISM = Math.max(1, Integer.parseInt(System.getProperty("llm.parallelism", props.getProperty("llm.parallelism", "8")).trim()));
             LLM_POOL = Executors.newFixedThreadPool(LLM_PARALLELISM, r -> {
                 Thread t = new Thread(r, "llm-call");
@@ -123,6 +125,10 @@ public class SentimentAnalysis {
     // The promotional check (prompt.promotional.movie). Versioned so a stricter definition can re-run
     // over every post: bump the name and each relevant post is checked once more.
     private static final String PASS_PROMO = "promo_v2";
+    // YouTube comments get their own check (prompt.promotional.youtube.movie): the video title is context,
+    // the comment alone is judged. Every scored comment is re-checked once under this name, whatever
+    // promo_v2 said.
+    private static final String PASS_PROMO_YT = "promo_yt_v3";
     private static final String[] SENTIMENT_TABLES = {"x_posts", "instagram_posts", "youtube_comments", "reddit_posts"};
     // mentions.platform for each source table (the copier's names).
     private static final Map<String, String> MENTION_PLATFORM = Map.of(
@@ -174,8 +180,7 @@ public class SentimentAnalysis {
                             // posts without the promotional check is cleared.
                             scored += processPromotional(conn, "x_posts", "created_at", "text");
                             scored += processPromotional(conn, "instagram_posts", "timestamp", "text");
-                            scored += processPromotional(conn, "youtube_comments", "published_at",
-                                    "CASE WHEN video_title IS NULL OR TRIM(video_title) = '' THEN text ELSE video_title || E'\\n' || text END");
+                            scored += processPromotionalYoutube(conn, null, false);
                             scored += processPromotional(conn, "reddit_posts", "created_at",
                                     "CASE WHEN text IS NULL OR TRIM(text) = '' THEN title ELSE title || E'\\n' || text END");
                             // Go straight into the next pass while there is a backlog; only wait
@@ -683,6 +688,61 @@ public class SentimentAnalysis {
                 });
         if (!batch.isEmpty()) {
             System.out.println("Promotional check: " + batch.size() + " " + tableName + " row(s)");
+        }
+        return batch.size();
+    }
+
+    // The promotional check for YouTube comments: like processPromotional, but the video title goes to the
+    // prompt as context ({video_title}) and only the comment is judged (PASS_PROMO_YT). entityId: only that
+    // film's comments. dryRun: print each verdict next to the stored flag and write nothing.
+    static int processPromotionalYoutube(Connection conn, Long entityId, boolean dryRun) throws SQLException {
+        if (PROMPT_PROMOTIONAL_YOUTUBE_TEMPLATE == null) {
+            return 0;
+        }
+        String sql = "SELECT id, text, keyword, author, video_title, is_promotional FROM youtube_comments" +
+                " WHERE sentiment_score > 0 AND sentiment_category = 'media.movie'" +
+                " AND text IS NOT NULL AND TRIM(text) <> ''" +
+                " AND keyword IS NOT NULL AND TRIM(keyword) <> ''" +
+                " AND '" + PASS_INITIAL + "' = ANY(sentiment_passes)" +
+                " AND NOT ('" + PASS_PROMO_YT + "' = ANY(sentiment_passes))" +
+                (entityId == null ? "" : " AND id IN (SELECT m.post_id FROM mentions m JOIN mention_entities me" +
+                        " ON me.mention_id = m.id WHERE m.platform = 'YOUTUBE' AND me.managed_entity_id = " + entityId.longValue() + ")") +
+                " ORDER BY published_at DESC NULLS LAST LIMIT " + PASS_LIMIT;
+        List<String[]> batch = new ArrayList<>();
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(sql)) {
+            while (rs.next()) {
+                batch.add(new String[]{rs.getString("id"), rs.getString("text"), rs.getString("keyword"),
+                        rs.getString("author"), rs.getString("video_title"), String.valueOf(rs.getObject("is_promotional"))});
+            }
+        }
+        String update = "UPDATE youtube_comments SET is_promotional = ? WHERE id = ?";
+        runLlmBatch("youtube_comments promotional", batch,
+                row -> {
+                    String author = row[3] == null ? "unknown" : row[3].replace("{", "(").replace("}", ")");
+                    String title = row[4] == null || row[4].isBlank() ? "unknown"
+                            : row[4].replace("{", "(").replace("}", ")").replace("\"", "'");
+                    String prompt = PROMPT_PROMOTIONAL_YOUTUBE_TEMPLATE.replace("{author}", author).replace("{video_title}", title);
+                    return callSentimentApi(prompt, row[1], row[2]);
+                },
+                (row, response) -> {
+                    Boolean promo = response.getIsPromotional();
+                    if (dryRun) {
+                        System.out.println("YT PROMO DRY RUN | was " + row[5] + " -> " + promo + " | " +
+                                row[1].replaceAll("\\s+", " ") + " | " + response.getReason());
+                        return;
+                    }
+                    if (promo != null) {
+                        try (PreparedStatement pstmt = conn.prepareStatement(update)) {
+                            pstmt.setBoolean(1, promo);
+                            pstmt.setString(2, row[0]);
+                            pstmt.executeUpdate();
+                        }
+                    }
+                    markPassDone(conn, "youtube_comments", row[0], PASS_PROMO_YT);
+                });
+        if (!batch.isEmpty()) {
+            System.out.println("Promotional check: " + batch.size() + " youtube_comments row(s)" + (dryRun ? " (dry run)" : ""));
         }
         return batch.size();
     }
@@ -1388,6 +1448,8 @@ public class SentimentAnalysis {
         // updateSentimentScore leaves any previously-stored value untouched instead of
         // overwriting it with a default.
         private Boolean is_promotional;
+        // The one-line reason the promotional prompts give (only printed, in dry runs).
+        private String reason;
 
         SentimentResponse() {
             this.category = "invalid";
@@ -1404,6 +1466,10 @@ public class SentimentAnalysis {
 
         public Boolean getIsPromotional() {
             return is_promotional;
+        }
+
+        public String getReason() {
+            return reason;
         }
 
         public void setCategory(String category) {
