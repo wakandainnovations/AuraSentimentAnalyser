@@ -38,6 +38,10 @@ public class SentimentAnalysis {
             .setSocketTimeout(120000)
             .build();
 
+    // How long a failed or timed-out LLM call waits before it is retried. 60s rather than 30s: when the
+    // cloud model is overloaded, retrying sooner only adds to the queue that is timing the calls out.
+    private static final int RETRY_WAIT_SECONDS = 60;
+
     static final String DB_URL;
     static final String USER;
     static final String PASS;
@@ -980,9 +984,9 @@ public class SentimentAnalysis {
                 if (++retryCount >= maxRetries) {
                     throw e;
                 }
-                System.err.println("LLM call failed (" + e.getMessage() + "). Retry " + retryCount + "/" + maxRetries + " in 30 seconds...");
+                System.err.println("LLM call failed (" + e.getMessage() + "). Retry " + retryCount + "/" + maxRetries + " in " + RETRY_WAIT_SECONDS + " seconds...");
                 try {
-                    Thread.sleep(30000);
+                    Thread.sleep(TimeUnit.SECONDS.toMillis(RETRY_WAIT_SECONDS));
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     throw new IOException("Interrupted while waiting to retry", ie);
@@ -1308,9 +1312,9 @@ public class SentimentAnalysis {
                 if (++retryCount >= maxRetries) {
                     throw e;
                 }
-                System.err.println("LLM call failed (" + e.getMessage() + "). Retry " + retryCount + "/" + maxRetries + " in 30 seconds...");
+                System.err.println("LLM call failed (" + e.getMessage() + "). Retry " + retryCount + "/" + maxRetries + " in " + RETRY_WAIT_SECONDS + " seconds...");
                 try {
-                    Thread.sleep(30000);
+                    Thread.sleep(TimeUnit.SECONDS.toMillis(RETRY_WAIT_SECONDS));
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     throw new IOException("Interrupted while waiting to retry", ie);
